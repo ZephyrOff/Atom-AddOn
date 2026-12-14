@@ -1,0 +1,12 @@
+# citadel
+.citadel
+
+__pycache__/
+*.pyc
+target/
+.env
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

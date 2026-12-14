@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atom</title>
+<link rel="icon" type="image/png" href="logo.png">
+<script src="theme.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="robanner" class="robanner" hidden>Accès en lecture seule : tu peux tout consulter, rien ne se modifie.</div>
+<div class="shell">
+  <aside class="side" id="side">
+    <div class="sidetop">
+      <div class="brand">
+        <img src="logo.png" width="30" height="30" alt="">
+        <b>Atom</b>
+      </div>
+      <button class="btn menubtn" id="menubtn" type="button" aria-expanded="false" aria-controls="sidebody">☰ Menu</button>
+    </div>
+    <div class="sidebody" id="sidebody">
+      <button class="btn searchbtn" id="searchbtn" type="button" aria-label="Rechercher">🔍 Rechercher <kbd>/</kbd></button>
+      <nav id="nav" aria-label="Navigation principale">
+        <div class="grp" data-g="surv" style="--c:var(--g1)">
+          <button class="gh" type="button" aria-expanded="false" aria-controls="items-surv"><span class="gl"><span class="dotc"></span>Surveillance</span><i aria-hidden="true">›</i></button>
+          <div class="items" id="items-surv">
+          <a href="#dashboard" data-r="dashboard">Tableau de bord</a>
+          <a href="#log" data-r="log">Journal</a>
+          <a href="#health" data-r="health">Santé</a>
+          </div>
+        </div>
+        <div class="grp" data-g="app" style="--c:var(--g2)">
+          <button class="gh" type="button" aria-expanded="false" aria-controls="items-app"><span class="gl"><span class="dotc"></span>Appareils</span><i aria-hidden="true">›</i></button>
+          <div class="items" id="items-app">
+          <a href="#clients" data-r="clients">Clients et groupes</a>
+          <a href="#access" data-r="access">Accès réseau</a>
+          </div>
+        </div>
+        <div class="grp" data-g="filt" style="--c:var(--g3)">
+          <button class="gh" type="button" aria-expanded="false" aria-controls="items-filt"><span class="gl"><span class="dotc"></span>Filtrage</span><i aria-hidden="true">›</i></button>
+          <div class="items" id="items-filt">
+          <a href="#filters" data-r="filters">Listes de filtrage</a>
+          <a href="#rules" data-r="rules">Règles personnalisées</a>
+          </div>
+        </div>
+        <div class="grp" data-g="dns" style="--c:var(--g4)">
+          <button class="gh" type="button" aria-expanded="false" aria-controls="items-dns"><span class="gl"><span class="dotc"></span>Résolution DNS</span><i aria-hidden="true">›</i></button>
+          <div class="items" id="items-dns">
+          <a href="#dns" data-r="dns">Upstreams et réglages</a>
+          <a href="#rewrites" data-r="rewrites">Réécritures</a>
+          <a href="#records" data-r="records">Enregistrements</a>
+          <a href="#cache" data-r="cache">Cache</a>
+          </div>
+        </div>
+        <div class="grp" data-g="adm" style="--c:var(--g5)">
+          <button class="gh" type="button" aria-expanded="false" aria-controls="items-adm"><span class="gl"><span class="dotc"></span>Administration</span><i aria-hidden="true">›</i></button>
+          <div class="items" id="items-adm">
+          <a href="#cluster" data-r="cluster">Cluster</a>
+          <a href="#history" data-r="history">Historique et sauvegardes</a>
+          <a href="#certs" data-r="certs">Certificats</a>
+          <a href="#security" data-r="security">Sécurité</a>
+          </div>
+        </div>
+      </nav>
+      <div class="nodechip" id="nodechip">…</div>
+      <div class="sidetools">
+        <button class="btn" id="theme" type="button"></button>
+        <button class="btn" id="logout" type="button">Se déconnecter</button>
+      </div>
+    </div>
+  </aside>
+  <main id="main" tabindex="-1"></main>
+  <div id="sov" class="overlay" hidden>
+    <div class="spanel card" role="dialog" aria-label="Recherche">
+      <input class="f" id="sq" placeholder="Domaine, client, règle, réécriture, upstream…" autocomplete="off" aria-label="Recherche">
+      <div id="sres" class="sres"></div>
+      <p class="muted" style="font-size:12px">Entrée pour ouvrir · Échap pour fermer</p>
+    </div>
+  </div>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+<script src="clients.js"></script>
+<script src="admin.js"></script>
+<script src="extra.js"></script>
+</body>
+</html>
