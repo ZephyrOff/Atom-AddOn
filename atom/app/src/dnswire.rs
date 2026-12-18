@@ -291,6 +291,49 @@ pub fn is_authenticated(resp: &[u8]) -> bool {
     resp.len() > 3 && resp[3] & 0x20 != 0
 }
 
+/// La réponse porte-t-elle bien sur la question posée ? Une erreur peut revenir sans section question.
+pub fn question_matches(query: &[u8], resp: &[u8]) -> bool {
+    if query.len() < 12 || resp.len() < 12 || resp[2] & 0x80 == 0 {
+        return false;
+    }
+    if u16::from_be_bytes([resp[4], resp[5]]) == 0 {
+        return resp[3] & 0x0F != 0;
+    }
+    let question = |b: &[u8]| {
+        let (name, p) = read_name(b, 12)?;
+        let tail: [u8; 4] = b.get(p..p + 4)?.try_into().ok()?;
+        Some((name, tail))
+    };
+    question(query).is_some_and(|q| Some(q) == question(resp))
+}
+
+/// Retire `elapsed` secondes à tous les TTL (sauf OPT), sans descendre sous `floor`.
+pub fn age_ttls(buf: &mut [u8], elapsed: u32, floor: u32) {
+    let _ = age_ttls_inner(buf, elapsed, floor);
+}
+
+fn age_ttls_inner(buf: &mut [u8], elapsed: u32, floor: u32) -> Option<()> {
+    let count = |b: &[u8], at: usize| Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]) as usize);
+    let records = count(buf, 6)? + count(buf, 8)? + count(buf, 10)?;
+    let mut pos = 12;
+    for _ in 0..count(buf, 4)? {
+        pos = read_name(buf, pos)?.1 + 4;
+    }
+    for _ in 0..records {
+        let (_, np) = read_name(buf, pos)?;
+        if np + 10 > buf.len() {
+            return None;
+        }
+        if u16::from_be_bytes([buf[np], buf[np + 1]]) != T_OPT {
+            let ttl = u32::from_be_bytes(buf[np + 4..np + 8].try_into().ok()?);
+            let aged = ttl.saturating_sub(elapsed).max(floor.min(ttl));
+            buf[np + 4..np + 8].copy_from_slice(&aged.to_be_bytes());
+        }
+        pos = np + 10 + u16::from_be_bytes([buf[np + 8], buf[np + 9]]) as usize;
+    }
+    Some(())
+}
+
 pub fn set_id(buf: &mut [u8], id: u16) {
     if buf.len() >= 2 {
         buf[0..2].copy_from_slice(&id.to_be_bytes());

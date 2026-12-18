@@ -51,7 +51,7 @@ pub async fn refresh(app: &Arc<App>, id: &str, force: bool) -> Result<()> {
         }
         let dir = app.cfg.data_dir.join("lists");
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(format!("{id}.txt")), &text)?;
+        crate::fsutil::write(&dir.join(format!("{id}.txt")), text.as_bytes())?;
         let updated = now_ms();
         {
             let mut m = app.lists_meta.lock();
@@ -75,12 +75,39 @@ pub async fn refresh(app: &Arc<App>, id: &str, force: bool) -> Result<()> {
     result
 }
 
+/// Rafraîchit plusieurs listes, quatre à la fois. Retourne les échecs.
+pub async fn refresh_many(app: &Arc<App>, lists: Vec<(String, String)>, force: bool) -> Vec<String> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for (id, name) in lists {
+        let (app, slots) = (app.clone(), slots.clone());
+        set.spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            match refresh(&app, &id, force).await {
+                Ok(()) => {
+                    tracing::info!("liste {name} synchronisée");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("synchro de la liste {name} : {e}");
+                    Some(format!("{name} : {e}"))
+                }
+            }
+        });
+    }
+    let mut errors = Vec::new();
+    while let Some(r) = set.join_next().await {
+        errors.extend(r.ok().flatten());
+    }
+    errors
+}
+
 /// Boucle de fond : rafraîchit les listes dont l'intervalle est écoulé.
 pub async fn run(app: Arc<App>) {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     loop {
-        let lists = app.store.list("lists");
-        for (id, v, _) in lists {
+        let mut due_lists = Vec::new();
+        for (id, v, _) in app.store.list("lists") {
             let Ok(cfg) = serde_json::from_value::<ListCfg>(v) else { continue };
             if cfg.kind != "url" || !cfg.enabled {
                 continue;
@@ -90,13 +117,10 @@ pub async fn run(app: Arc<App>) {
             let due = meta.updated_at == 0 || now.saturating_sub(meta.updated_at) >= cfg.interval_hours.max(1) * 3_600_000;
             let retry_ok = now.saturating_sub(meta.last_attempt) >= 10 * 60_000;
             if due && retry_ok {
-                if let Err(e) = refresh(&app, &id, false).await {
-                    tracing::warn!("synchro de la liste {} : {e}", cfg.name);
-                } else {
-                    tracing::info!("liste {} synchronisée", cfg.name);
-                }
+                due_lists.push((id, cfg.name));
             }
         }
+        refresh_many(&app, due_lists, false).await;
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
 }

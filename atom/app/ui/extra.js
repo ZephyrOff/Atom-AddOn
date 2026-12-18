@@ -169,77 +169,69 @@ pages.health = async function (token) {
 
 // ---------- autorisations temporaires (page Règles) ----------
 
-{
-  const orig = pages.rules;
-  pages.rules = async function (token) {
-    await orig(token);
+async function tempAllowCard(token) {
+  if (token !== routeToken) return;
+  const card = document.createElement('div');
+  card.className = 'card'; card.id = 'tmpcard'; card.style.marginTop = '14px';
+  card.innerHTML = `<h2>Autorisations temporaires</h2>
+    <p class="muted" style="margin-bottom:10px">Le filtrage est ignoré pour ce domaine et ses sous-domaines, puis revient tout seul. Utile quand un site casse.</p>
+    <div class="row" data-w><input class="f grow" id="tad" placeholder="www.exemple.com" aria-label="Domaine"><select class="f" id="tam" style="width:auto"><option value="15">15 min</option><option value="60" selected>1 h</option><option value="1440">1 jour</option><option value="10080">7 jours</option></select><button class="btn pri" id="taadd">Autoriser</button></div>
+    <div id="talist" style="margin-top:12px"></div>`;
+  main.appendChild(card);
+  async function draw() {
+    const list = (await get('c/tempallow')).filter(t => t.until > Date.now()).sort((a, b) => a.until - b.until);
     if (token !== routeToken) return;
-    const card = document.createElement('div');
-    card.className = 'card'; card.id = 'tmpcard'; card.style.marginTop = '14px';
-    card.innerHTML = `<h2>Autorisations temporaires</h2>
-      <p class="muted" style="margin-bottom:10px">Le filtrage est ignoré pour ce domaine et ses sous-domaines, puis revient tout seul. Utile quand un site casse.</p>
-      <div class="row" data-w><input class="f grow" id="tad" placeholder="www.exemple.com" aria-label="Domaine"><select class="f" id="tam" style="width:auto"><option value="15">15 min</option><option value="60" selected>1 h</option><option value="1440">1 jour</option><option value="10080">7 jours</option></select><button class="btn pri" id="taadd">Autoriser</button></div>
-      <div id="talist" style="margin-top:12px"></div>`;
-    main.appendChild(card);
-    async function draw() {
-      const list = (await get('c/tempallow')).filter(t => t.until > Date.now()).sort((a, b) => a.until - b.until);
-      if (token !== routeToken) return;
-      $('#talist').innerHTML = list.length
-        ? `<div class="tblwrap"><table><tbody>${list.map(t => `<tr><td class="mono">${esc(t.domain)}</td><td>encore ${remaining(t.until)}</td><td><button class="btn sm" data-w data-tadel="${esc(t.id)}">Retirer</button></td></tr>`).join('')}</tbody></table></div>`
-        : '<div class="empty" style="padding:8px">Aucune autorisation en cours</div>';
-    }
-    $('#taadd').onclick = guard(async () => {
-      await api('POST', 'tempallow', { domain: $('#tad').value, minutes: +$('#tam').value });
-      $('#tad').value = ''; toast('Domaine autorisé temporairement'); await draw();
-    });
-    main.onclick = guard(async e => {
-      const t = e.target.closest('[data-tadel]');
-      if (t) { await api('DELETE', 'c/tempallow/' + encodeURIComponent(t.dataset.tadel)); toast('Autorisation retirée'); await draw(); }
-    });
-    await draw();
-    every(draw, 10000);
-  };
+    $('#talist').innerHTML = list.length
+      ? `<div class="tblwrap"><table><tbody>${list.map(t => `<tr><td class="mono">${esc(t.domain)}</td><td>encore ${remaining(t.until)}</td><td><button class="btn sm" data-w data-tadel="${esc(t.id)}">Retirer</button></td></tr>`).join('')}</tbody></table></div>`
+      : '<div class="empty" style="padding:8px">Aucune autorisation en cours</div>';
+  }
+  $('#taadd').onclick = guard(async () => {
+    await api('POST', 'tempallow', { domain: $('#tad').value, minutes: +$('#tam').value });
+    $('#tad').value = ''; toast('Domaine autorisé temporairement'); await draw();
+  });
+  main.onclick = guard(async e => {
+    const t = e.target.closest('[data-tadel]');
+    if (t) { await api('DELETE', 'c/tempallow/' + encodeURIComponent(t.dataset.tadel)); toast('Autorisation retirée'); await draw(); }
+  });
+  await draw();
+  every(draw, 10000);
 }
 
 // ---------- accès en lecture seule (page Sécurité) ----------
 
-{
-  const orig = pages.security;
-  pages.security = async function (token, p) {
-    await orig(token, p);
-    if (token !== routeToken) return;
-    const [ev, me] = await Promise.all([get('auth/events'), get('auth/me')]);
-    if (token !== routeToken || me.readonly) return;
-    const card = document.createElement('div');
-    card.className = 'card'; card.style.marginTop = '14px';
-    card.innerHTML = `<h2>Accès en lecture seule ${ev.readonly_enabled ? '<span class="tag ok">activé</span>' : '<span class="tag">désactivé</span>'}</h2>
-      <p class="muted" style="margin-bottom:10px">Un second mot de passe pour consulter l'interface sans pouvoir rien modifier (écran mural, proche). À la connexion, l'utilisateur est <b class="mono">lecture</b>. Cet accès ne voit ni les jetons, ni les sauvegardes, ni les certificats, ni le code d'appairage. Ce réglage est propre à ce nœud.</p>
-      <div class="row"><input class="f grow" id="rop" type="password" autocomplete="new-password" placeholder="Mot de passe de lecture seule (8 caractères minimum)" aria-label="Mot de passe de lecture seule"><button class="btn pri" id="rosave">${ev.readonly_enabled ? 'Changer le mot de passe' : 'Activer'}</button>${ev.readonly_enabled ? '<button class="btn danger" id="rooff">Supprimer cet accès</button>' : ''}</div>`;
-    main.appendChild(card);
-    const set = guard(async pw => { await api('POST', 'auth/readonly', { password: pw }); toast(pw ? 'Accès en lecture seule enregistré' : 'Accès en lecture seule supprimé'); route(); });
-    $('#rosave').onclick = () => set($('#rop').value);
-    if ($('#rooff')) $('#rooff').onclick = () => set('');
-    // adresses d'écoute (DNS et interface web)
-    const L = await get('listen');
-    if (token !== routeToken) return;
-    const lc = document.createElement('div');
-    lc.className = 'card';
-    const opt = (cur, v, label) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${label}</option>`;
-    const sel = (id, cur, locked) => `<select class="f" id="${id}" ${locked ? 'disabled' : ''}>${opt(cur, '0.0.0.0', '0.0.0.0 : tout le réseau')}${opt(cur, '127.0.0.1', '127.0.0.1 : cette machine seulement')}</select>`;
-    lc.innerHTML = `<h2>Adresses d'écoute</h2>
-      <p class="muted" style="margin-bottom:10px">Choisis qui peut joindre le serveur DNS (port ${esc(L.dns.port)}) et l'interface web (port ${esc(L.http.port)}). En <b class="mono">127.0.0.1</b>, seule cette machine y accède. Le changement s'applique au prochain redémarrage d'Atom.</p>
-      <div class="cols"><label class="lbl">Serveur DNS${sel('lbd', L.dns.host)}</label>
-      <label class="lbl">Interface web${sel('lbh', L.http.host, L.ingress)}${L.ingress ? '<span class="muted">Imposé en 0.0.0.0 avec l’accès Home Assistant.</span>' : ''}</label></div>
-      <div class="row" style="margin-top:12px"><button class="btn pri" id="lbsave">Enregistrer</button><span class="muted" id="lbinfo">Actuellement : DNS ${esc(L.dns.host)} · web ${esc(L.http.host)}</span></div>`;
-    main.appendChild(lc);
-    $('#lbsave').onclick = guard(async () => {
-      const dns = $('#lbd').value, http = $('#lbh').value;
-      if (http === '127.0.0.1' && !confirm('Après le redémarrage, l’interface ne sera plus accessible depuis un autre appareil que cette machine. Continuer ?')) return;
-      await api('POST', 'listen', { dns, http });
-      toast('Enregistré : redémarre Atom pour appliquer');
-      $('#lbinfo').textContent = 'À appliquer : redémarre Atom (add-on, service ou conteneur).';
-    });
-  };
+async function securityExtras(token) {
+  if (token !== routeToken) return;
+  const [ev, me] = await Promise.all([get('auth/events'), get('auth/me')]);
+  if (token !== routeToken || me.readonly) return;
+  const card = document.createElement('div');
+  card.className = 'card'; card.style.marginTop = '14px';
+  card.innerHTML = `<h2>Accès en lecture seule ${ev.readonly_enabled ? '<span class="tag ok">activé</span>' : '<span class="tag">désactivé</span>'}</h2>
+    <p class="muted" style="margin-bottom:10px">Un second mot de passe pour consulter l'interface sans pouvoir rien modifier (écran mural, proche). À la connexion, l'utilisateur est <b class="mono">lecture</b>. Cet accès ne voit ni les jetons, ni les sauvegardes, ni les certificats, ni le code d'appairage. Ce réglage est propre à ce nœud.</p>
+    <div class="row"><input class="f grow" id="rop" type="password" autocomplete="new-password" placeholder="Mot de passe de lecture seule (8 caractères minimum)" aria-label="Mot de passe de lecture seule"><button class="btn pri" id="rosave">${ev.readonly_enabled ? 'Changer le mot de passe' : 'Activer'}</button>${ev.readonly_enabled ? '<button class="btn danger" id="rooff">Supprimer cet accès</button>' : ''}</div>`;
+  main.appendChild(card);
+  const set = guard(async pw => { await api('POST', 'auth/readonly', { password: pw }); toast(pw ? 'Accès en lecture seule enregistré' : 'Accès en lecture seule supprimé'); route(); });
+  $('#rosave').onclick = () => set($('#rop').value);
+  if ($('#rooff')) $('#rooff').onclick = () => set('');
+  // adresses d'écoute (DNS et interface web)
+  const L = await get('listen');
+  if (token !== routeToken) return;
+  const lc = document.createElement('div');
+  lc.className = 'card';
+  const opt = (cur, v, label) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${label}</option>`;
+  const sel = (id, cur, locked) => `<select class="f" id="${id}" ${locked ? 'disabled' : ''}>${opt(cur, '0.0.0.0', '0.0.0.0 : tout le réseau')}${opt(cur, '127.0.0.1', '127.0.0.1 : cette machine seulement')}</select>`;
+  lc.innerHTML = `<h2>Adresses d'écoute</h2>
+    <p class="muted" style="margin-bottom:10px">Choisis qui peut joindre le serveur DNS (port ${esc(L.dns.port)}) et l'interface web (port ${esc(L.http.port)}). En <b class="mono">127.0.0.1</b>, seule cette machine y accède. Le changement s'applique au prochain redémarrage d'Atom.</p>
+    <div class="cols"><label class="lbl">Serveur DNS${sel('lbd', L.dns.host)}</label>
+    <label class="lbl">Interface web${sel('lbh', L.http.host, L.ingress)}${L.ingress ? '<span class="muted">Imposé en 0.0.0.0 avec l’accès Home Assistant.</span>' : ''}</label></div>
+    <div class="row" style="margin-top:12px"><button class="btn pri" id="lbsave">Enregistrer</button><span class="muted" id="lbinfo">Actuellement : DNS ${esc(L.dns.host)} · web ${esc(L.http.host)}</span></div>`;
+  main.appendChild(lc);
+  $('#lbsave').onclick = guard(async () => {
+    const dns = $('#lbd').value, http = $('#lbh').value;
+    if (http === '127.0.0.1' && !confirm('Après le redémarrage, l’interface ne sera plus accessible depuis un autre appareil que cette machine. Continuer ?')) return;
+    await api('POST', 'listen', { dns, http });
+    toast('Enregistré : redémarre Atom pour appliquer');
+    $('#lbinfo').textContent = 'À appliquer : redémarre Atom (add-on, service ou conteneur).';
+  });
 }
 
 // ---------- recherche globale ----------

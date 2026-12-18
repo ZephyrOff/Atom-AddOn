@@ -25,6 +25,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/tls/cluster/off", post(cluster_off))
         .route("/api/tls/cluster/resume", post(cluster_resume))
         .route("/api/tls/cluster/renew", post(cluster_renew))
+        .route("/api/tls/cluster/ca-export", post(ca_export))
+        .route("/api/tls/cluster/ca-import", post(ca_import))
         .route("/api/tls/ca.crt", get(ca_download))
         .route("/api/sync/tlsinfo", get(sync_tlsinfo))
         .route("/api/sync/enroll", post(sync_enroll))
@@ -372,6 +374,88 @@ async fn ca_download(State(app): State<Arc<App>>) -> Response {
     }
 }
 
+// ---------- sauvegarde de l'autorité ----------
+
+const PASSPHRASE_MIN: usize = 10;
+
+fn bundle_key(passphrase: &str, salt: &[u8]) -> Result<ring::aead::LessSafeKey, ApiErr> {
+    let mut key = [0u8; 32];
+    argon2::Argon2::default().hash_password_into(passphrase.as_bytes(), salt, &mut key).map_err(err)?;
+    let key = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key).map_err(|_| bad("clé de chiffrement refusée"))?;
+    Ok(ring::aead::LessSafeKey::new(key))
+}
+
+fn seal(passphrase: &str, plain: &[u8]) -> Result<Value, ApiErr> {
+    let (mut salt, mut nonce) = ([0u8; 16], [0u8; 12]);
+    getrandom::fill(&mut salt).map_err(err)?;
+    getrandom::fill(&mut nonce).map_err(err)?;
+    let mut data = plain.to_vec();
+    bundle_key(passphrase, &salt)?
+        .seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::empty(), &mut data)
+        .map_err(|_| bad("chiffrement impossible"))?;
+    Ok(json!({"format": "atom-ca", "salt": hex::encode(salt), "nonce": hex::encode(nonce), "data": hex::encode(data)}))
+}
+
+fn unseal(passphrase: &str, bundle: &Value) -> Result<Vec<u8>, ApiErr> {
+    let field = |k: &str| bundle[k].as_str().and_then(|s| hex::decode(s).ok()).ok_or_else(|| bad("ce fichier n'est pas une sauvegarde d'autorité Atom"));
+    if bundle["format"] != "atom-ca" {
+        return Err(bad("ce fichier n'est pas une sauvegarde d'autorité Atom"));
+    }
+    let (salt, mut data) = (field("salt")?, field("data")?);
+    let nonce: [u8; 12] = field("nonce")?.try_into().map_err(|_| bad("sauvegarde abîmée"))?;
+    let plain = bundle_key(passphrase, &salt)?
+        .open_in_place(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::empty(), &mut data)
+        .map_err(|_| bad("phrase secrète incorrecte ou fichier abîmé"))?;
+    Ok(plain.to_vec())
+}
+
+#[derive(Deserialize)]
+struct CaExport {
+    passphrase: String,
+}
+
+async fn ca_export(State(app): State<Arc<App>>, Json(r): Json<CaExport>) -> Res {
+    if r.passphrase.chars().count() < PASSPHRASE_MIN {
+        return Err(bad(format!("la phrase secrète doit faire au moins {PASSPHRASE_MIN} caractères")));
+    }
+    let (Some(ca), Some(key)) = (tls::read(&app, "ca.crt"), tls::read(&app, "ca.key")) else {
+        return Err(bad("ce nœud ne détient pas la clé de l'autorité"));
+    };
+    seal(&r.passphrase, json!({"ca_pem": ca, "key_pem": key}).to_string().as_bytes()).map(Json)
+}
+
+#[derive(Deserialize)]
+struct CaImport {
+    passphrase: String,
+    bundle: Value,
+}
+
+/// Redonne à ce nœud l'autorité du cluster, par exemple après la perte du nœud qui la détenait.
+async fn ca_import(State(app): State<Arc<App>>, Json(r): Json<CaImport>) -> Res {
+    let plain: Value = serde_json::from_slice(&unseal(&r.passphrase, &r.bundle)?).map_err(err)?;
+    let (Some(ca), Some(key)) = (plain["ca_pem"].as_str(), plain["key_pem"].as_str()) else {
+        return Err(bad("sauvegarde incomplète"));
+    };
+    tls::certified_key(ca, key).map_err(err)?;
+    let member = app.node.lock().tls.cluster_mode == "ca";
+    if member && tls::read(&app, "ca.crt").is_some_and(|c| tls::fingerprint(&c) != tls::fingerprint(ca)) {
+        return Err(bad("ce n'est pas l'autorité utilisée par ce cluster"));
+    }
+    let names = need_names(&app)?;
+    let (crt, node_key) = tls::issue_leaf(ca, key, &names, &app.node_name(), LEAF_DAYS).map_err(err)?;
+    tls::write(&app, "ca.crt", ca).map_err(err)?;
+    tls::write(&app, "ca.key", key).map_err(err)?;
+    tls::write(&app, "node.crt", &crt).map_err(err)?;
+    tls::write(&app, "node.key", &node_key).map_err(err)?;
+    {
+        let mut n = app.node.lock();
+        n.tls.cluster_mode = "ca".into();
+        n.ca_url = String::new();
+    }
+    reload(&app);
+    Ok(Json(json!({"ok": true, "pairing_code": pairing_code(&app)})))
+}
+
 // ---------- appairage (côté nœud qui accueille) ----------
 
 async fn sync_tlsinfo(State(app): State<Arc<App>>) -> Res {
@@ -433,4 +517,17 @@ async fn sync_enroll(State(app): State<Arc<App>>, Json(r): Json<EnrollReq>) -> R
     }
     reload(&app);
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_sauvegarde_de_l_autorite_ne_s_ouvre_qu_avec_la_phrase() {
+        let bundle = seal("une phrase assez longue", b"secret").ok().unwrap();
+        assert!(!bundle.to_string().contains("secret"));
+        assert_eq!(unseal("une phrase assez longue", &bundle).ok().unwrap(), b"secret");
+        assert!(unseal("une autre phrase", &bundle).is_err());
+    }
 }

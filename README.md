@@ -29,7 +29,7 @@ Le port 53 doit être libre sur la machine.
 | `node_name` | Nom du nœud dans le cluster |
 | `advertise_url` | Adresse annoncée aux autres nœuds, par exemple `http://IP-de-Home-Assistant:3000` |
 | `allowed_origins` | Origines web acceptées en plus de l'adresse d'accès |
-| `log_retention` | Nombre d'entrées gardées dans le journal (100000 par défaut) |
+| `log_retention` | Plafond de sécurité du journal, en entrées par nœud (1000000 par défaut). La durée de conservation se règle dans Paramètres DNS → Journal (7 jours par défaut) |
 
 Par le panneau de la barre latérale (ingress), aucun mot de passe supplémentaire n'est demandé : Home Assistant a déjà authentifié l'utilisateur.
 
@@ -64,6 +64,6 @@ Le code d'Atom, sa documentation, l'API et l'installation hors Home Assistant (D
 
 Publier une nouvelle version :
 
-1. Place le dépôt de l'application dans un dossier `app`, à côté de celui-ci.
+1. Place le dépôt de l'application dans un dossier `Atom`, à côté de celui-ci.
 2. Lance `scripts/sync-app.ps1` (Windows) ou `scripts/sync-app.sh` (Linux).
 3. Mets la même version dans `atom/config.yaml`, puis valide et pousse. Sans augmentation de version, Home Assistant ne propose pas la mise à jour.

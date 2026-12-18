@@ -86,7 +86,10 @@ function areaTile(href, label, value, pct, series, color) {
 }
 const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { fail(e); } };
 
-function every(fn, ms) { timers.push(setInterval(() => { fn().catch(() => {}); }, ms)); }
+// Rien n'est interrogé tant que l'onglet est caché ; au retour, la page est rafraîchie tout de suite.
+let refreshers = [];
+const quietly = fn => { if (!document.hidden) fn().catch(() => {}); };
+function every(fn, ms) { refreshers.push(fn); timers.push(setInterval(() => quietly(fn), ms)); }
 function ago(ms) {
   if (!ms) return 'jamais';
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
@@ -419,7 +422,7 @@ pages.filters = async function (token) {
 
 pages.dns = async function (token) {
   main.innerHTML = `<div class="head"><div><h1>Paramètres DNS</h1><p>Les upstreams sont essayés dans l'ordre de la liste. Glisse une ligne ou utilise les flèches pour changer la priorité.</p></div></div>
-    <div class="tabsbar" id="dtabs" role="tablist"><button data-tab="up" role="tab">Upstreams</button><button data-tab="cache" role="tab">Cache</button><button data-tab="block" role="tab">Blocage</button><button data-tab="dnssec" role="tab">DNSSEC</button></div>
+    <div class="tabsbar" id="dtabs" role="tablist"><button data-tab="up" role="tab">Upstreams</button><button data-tab="cache" role="tab">Cache</button><button data-tab="block" role="tab">Blocage</button><button data-tab="dnssec" role="tab">DNSSEC</button><button data-tab="log" role="tab">Journal</button></div>
     <div data-p="up">
     <div class="card"><h2>Upstreams <span class="row"><div class="seg" id="mode"><button data-m="ordered">Par priorité</button><button data-m="parallel">En parallèle</button></div></span></h2>
       <div class="tblwrap"><table><thead><tr><th></th><th>Priorité</th><th>Actif</th><th>État</th><th>Nom</th><th>Adresse</th><th>Latence</th><th></th></tr></thead><tbody id="ut"></tbody></table></div>
@@ -446,7 +449,11 @@ pages.dns = async function (token) {
         <p class="note">Adresse nulle : le navigateur échoue tout de suite. NXDOMAIN : le nom « n'existe pas ». REFUSED : le serveur refuse de répondre (certains appareils réessayent plus longtemps).</p></div></div></div>
     <div data-p="dnssec" hidden><div class="card"><h2>DNSSEC</h2><div class="stack" style="max-width:640px"><div class="row">${sw(false, 'id="dsec"')}<span>Demander la validation DNSSEC aux upstreams</span></div>
         <div class="row"><button class="btn pri savebtn">Enregistrer</button></div>
-        <p class="note">Atom demande à l'upstream de valider les signatures (bits DO et AD) et signale dans le journal les réponses authentifiées. La validation est faite par l'upstream, pas par Atom : choisis des upstreams qui valident (Cloudflare, Quad9, Google). Une réponse falsifiée est alors refusée (SERVFAIL). Les enregistrements de signature peuvent alourdir les réponses.</p></div></div></div>`;
+        <p class="note">Atom demande à l'upstream de valider les signatures (bits DO et AD) et signale dans le journal les réponses authentifiées. La validation est faite par l'upstream, pas par Atom : choisis des upstreams qui valident (Cloudflare, Quad9, Google). Une réponse falsifiée est alors refusée (SERVFAIL). Les enregistrements de signature peuvent alourdir les réponses.</p></div></div></div>
+    <div data-p="log" hidden><div class="card"><h2>Journal des requêtes</h2><div class="stack" style="max-width:640px"><div class="row">${sw(true, 'id="le"')}<span>Enregistrer les requêtes</span></div>
+        <label class="lbl">Durée de conservation (jours)<input class="f" id="lr" type="number" min="1" max="365"></label>
+        <div class="row"><button class="btn pri savebtn">Enregistrer</button><button class="btn danger" id="lclear">Vider le journal</button></div>
+        <p class="note">Le journal contient l'historique de navigation du réseau. Ces réglages et « Vider » s'appliquent à tous les nœuds. Désactivé, plus rien n'est enregistré et les statistiques n'avancent plus.</p></div></div></div>`;
   {
     let tab = 'up';
     try { tab = sessionStorage.getItem('atom-dns-tab') || 'up'; } catch { /* ignoré */ }
@@ -485,6 +492,7 @@ pages.dns = async function (token) {
     }).join('') : '<tr><td colspan="8" class="empty">Aucun upstream : aucune requête ne pourra être résolue.</td></tr>';
     if (document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'SELECT') {
       $('#bm').value = set.block_mode; $('#dsec').checked = !!set.dnssec; $('#ce').checked = set.cache_enabled; $('#cs').value = set.cache_size; $('#ct').value = set.timeout_ms;
+      $('#le').checked = set.log_enabled !== false; $('#lr').value = set.log_retention_days || 7;
     }
   }
   async function reorder(ids) { await api('POST', 'upstreams/reorder', { ids }); await load(); draw(); toast('Priorité mise à jour'); }
@@ -511,11 +519,17 @@ pages.dns = async function (token) {
   });
   $('#mode').onclick = guard(async e => { const b = e.target.closest('button'); if (!b) return; await saveSettings({ upstream_mode: b.dataset.m }); set.upstream_mode = b.dataset.m; draw(); });
   const saveAll = guard(async () => {
-    await saveSettings({ block_mode: $('#bm').value, dnssec: $('#dsec').checked, cache_enabled: $('#ce').checked, cache_size: +$('#cs').value, timeout_ms: +$('#ct').value });
+    await saveSettings({ block_mode: $('#bm').value, dnssec: $('#dsec').checked, cache_enabled: $('#ce').checked, cache_size: +$('#cs').value, timeout_ms: +$('#ct').value, log_enabled: $('#le').checked, log_retention_days: +$('#lr').value || 7 });
     toast('Réglages enregistrés'); await load(); draw();
   });
   $$('.savebtn').forEach(b => (b.onclick = saveAll));
   $('#flush').onclick = guard(async () => { await api('POST', 'cache/flush'); toast('Cache vidé'); });
+  $('#lclear').onclick = guard(async () => {
+    const b = $('#lclear');
+    if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'Confirmer : effacer sur tous les nœuds'; setTimeout(() => { b.dataset.sure = ''; b.textContent = 'Vider le journal'; }, 4000); return; }
+    b.dataset.sure = ''; b.textContent = 'Vider le journal';
+    await api('POST', 'log/clear'); toast('Journal vidé');
+  });
   main.onclick = guard(async e => {
     const t = e.target.closest('button'); if (!t) return;
     const ids = ups.map(u => u.id);
@@ -574,6 +588,7 @@ pages.rules = async function (token) {
     $('#tout').innerHTML = `<span class="tag ${c}">${t}</span> ${r.rule ? `par <b class="mono">${esc(r.rule)}</b>${r.list ? ` <span class="muted">(${esc(r.list)})</span>` : ''}` : esc(r.detail || '')}`;
   });
   $('#tgo').onclick = test; $('#td').onkeydown = e => { if (e.key === 'Enter') test(); };
+  await tempAllowCard(token); // extra.js
 };
 
 pages.records = async function (token) {
@@ -653,8 +668,9 @@ pages.records = async function (token) {
 pages.cluster = async function (token) {
   main.innerHTML = `<div class="head"><div><h1>Cluster</h1><p>Les nœuds appairés partagent la configuration et le journal en direct. Chacun reste utilisable seul si l'autre tombe.</p></div>
     <button class="btn" id="syncnow">Synchroniser maintenant</button></div><div id="cbody"></div>`;
-  let joinOpen = false;
+  let joinOpen = false, sure = '';
   async function draw() {
+    if (sure) return;
     const [c, h] = await Promise.all([get('cluster'), get('health')]);
     if (token !== routeToken) return;
     const active = document.activeElement && document.activeElement.closest('#joinbox');
@@ -679,8 +695,10 @@ pages.cluster = async function (token) {
         <div class="card"><h2>Code d'appairage de ce nœud</h2>
           <p class="muted" style="margin-bottom:10px">À saisir sur l'autre nœud pour qu'il rejoigne celui-ci.</p>
           <div class="token" id="tk">${esc(c.pairing_code)}</div>
-          <div class="row" style="margin-top:10px"><button class="btn sm" id="cp">Copier</button></div>
-          <p class="note" style="margin-top:14px">Les échanges entre nœuds passent en HTTP simple, protégés par ce code. Garde le cluster sur ton réseau local, ou place les nœuds derrière un VPN ou un reverse proxy HTTPS.</p></div></div>`;
+          <div class="row" style="margin-top:10px"><button class="btn sm" id="cp">Copier</button><button class="btn sm" id="rekey">Changer le code</button></div>
+          <p class="note" style="margin-top:14px">${c.cluster_mode === 'off'
+            ? 'Les échanges entre nœuds passent en HTTP simple, protégés par ce code. Garde le cluster sur ton réseau local, ou active le chiffrement dans la page Certificats.'
+            : 'Les échanges entre nœuds sont chiffrés et chaque nœud présente un certificat (mTLS).'} Retirer un nœud change le code : les nœuds restants le reçoivent automatiquement.</p></div></div>`;
   }
   main.onclick = guard(async e => {
     const t = e.target.closest('button'); if (!t) return;
@@ -692,7 +710,14 @@ pages.cluster = async function (token) {
       draw();
     }
     else if (t.id === 'cp') { try { await navigator.clipboard.writeText($('#tk').textContent); toast('Code copié'); } catch { const r = document.createRange(); r.selectNodeContents($('#tk')); getSelection().removeAllRanges(); getSelection().addRange(r); toast('Sélectionné, copie avec Ctrl+C'); } }
-    else if (t.dataset.rm) { await api('DELETE', `cluster/peers/${t.dataset.rm}`); draw(); }
+    else if (t.dataset.rm || t.id === 'rekey') {
+      const label = t.textContent;
+      if (t.dataset.sure !== '1') { t.dataset.sure = '1'; sure = t.dataset.rm || 'rekey'; t.textContent = 'Confirmer ?'; setTimeout(() => { sure = ''; t.dataset.sure = ''; t.textContent = label; }, 4000); return; }
+      sure = '';
+      const r = t.dataset.rm ? await api('DELETE', `cluster/peers/${t.dataset.rm}`) : await api('POST', 'cluster/rekey');
+      toast(r.pending.length ? `Code changé. En attente : ${r.pending.join(', ')}` : 'Code du cluster changé');
+      draw();
+    }
   });
   await draw();
   every(draw, 3000);
@@ -766,6 +791,7 @@ pages.security = async function (token) {
     }
   });
   $('#rev').onclick = guard(async () => { await api('POST', 'auth/revoke-others'); toast('Autres sessions fermées'); pages.security(token); });
+  await securityExtras(token); // extra.js
 };
 
 // ---------- routeur ----------
@@ -784,7 +810,7 @@ async function nodeChip() {
 }
 
 async function route() {
-  timers.forEach(clearInterval); timers = [];
+  timers.forEach(clearInterval); timers = []; refreshers = [];
   main.onclick = main.onchange = main.oninput = main.ondragstart = main.ondragover = main.ondragend = main.ondrop = null;
   const full = (location.hash || '#dashboard').slice(1);
   const [name, ...rest] = full.split('/');
@@ -812,6 +838,7 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', themeLabel
 themeLabel();
 $('#logout').onclick = logout;
 get('auth/me').then(m => { if (m.ingress) $('#logout').hidden = true; }).catch(() => {});
-setInterval(nodeChip, 10000);
+setInterval(() => quietly(nodeChip), 10000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { quietly(nodeChip); refreshers.forEach(quietly); } });
 // Les pages de clients.js sont chargées après ce fichier : on démarre quand tout est prêt.
 window.addEventListener('load', route);

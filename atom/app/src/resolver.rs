@@ -5,9 +5,10 @@ use crate::dnswire::{self, Query, Rr};
 use crate::engine::{Engine, RewriteEntry, RwAns};
 use crate::filter::{self, HitKind, Rw};
 use crate::qlog::LogEntry;
-use crate::state::{App, CacheEntry};
+use crate::state::{App, CacheEntry, CacheKey, Fetched};
 use crate::store::now_ms;
 use crate::upstream;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -128,22 +129,24 @@ pub fn resolve_addrs<'a>(
     })
 }
 
-async fn forward_cached(app: &Arc<App>, eng: &Engine, q: &Query, req: &[u8]) -> Result<(Vec<u8>, String, bool), String> {
-    let key = (q.name.clone(), q.qtype, q.qclass);
-    let use_cache = eng.settings.cache_enabled && q.qtype != 255;
-    if use_cache {
-        let mut c = app.cache.lock();
-        if let Some(e) = c.get(&key) {
-            if e.expires > Instant::now() {
-                let mut d = e.data.clone();
-                dnswire::set_id(&mut d, q.id);
-                app.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok((d, "cache".into(), true));
-            }
-            c.remove(&key);
-        }
-        app.cache_misses.fetch_add(1, Ordering::Relaxed);
+/// Durée pendant laquelle une réponse périmée peut encore servir quand aucun upstream ne répond.
+const STALE: Duration = Duration::from_secs(24 * 3600);
+
+/// Libère de la place : d'abord les réponses périmées, puis le dixième qui expire le plus tôt.
+fn evict(c: &mut HashMap<CacheKey, CacheEntry>, size: usize) {
+    let now = Instant::now();
+    c.retain(|_, e| e.expires > now);
+    if c.len() < size || c.is_empty() {
+        return;
     }
+    let mut ends: Vec<Instant> = c.values().map(|e| e.expires).collect();
+    let n = (size / 10).clamp(1, ends.len()) - 1;
+    let cut = *ends.select_nth_unstable(n).1;
+    c.retain(|_, e| e.expires > cut);
+}
+
+/// Interroge les upstreams et met la réponse en cache.
+async fn fetch(app: &Arc<App>, eng: &Engine, name: &str, key: Option<CacheKey>, req: &[u8]) -> Fetched {
     let tmo = Duration::from_millis(eng.settings.timeout_ms);
     let parallel = eng.settings.upstream_mode == "parallel";
     let sent;
@@ -153,28 +156,113 @@ async fn forward_cached(app: &Arc<App>, eng: &Engine, q: &Query, req: &[u8]) -> 
     } else {
         req
     };
-    match upstream::forward(&eng.upstreams, &app.health, parallel, &q.name, req, tmo).await {
-        Ok((mut resp, name)) => {
-            dnswire::set_id(&mut resp, q.id);
-            if use_cache {
-                if let Some(info) = dnswire::response_info(&resp) {
-                    if (info.rcode == 0 || info.rcode == dnswire::RC_NXDOMAIN) && !info.truncated {
-                        let ttl = info.ttl.unwrap_or(30).clamp(5, 3600);
-                        let mut c = app.cache.lock();
-                        if c.len() >= eng.settings.cache_size {
-                            let now = Instant::now();
-                            c.retain(|_, e| e.expires > now);
-                            if c.len() >= eng.settings.cache_size {
-                                c.clear();
-                            }
-                        }
-                        c.insert(key, CacheEntry { data: resp.clone(), expires: Instant::now() + Duration::from_secs(ttl as u64) });
+    let (resp, up) = upstream::forward(&eng.upstreams, &app.health, parallel, name, req, tmo).await.map_err(|e| e.to_string())?;
+    if let (Some(key), Some(info)) = (key, dnswire::response_info(&resp)) {
+        if (info.rcode == 0 || info.rcode == dnswire::RC_NXDOMAIN) && !info.truncated {
+            let ttl = info.ttl.unwrap_or(30).clamp(5, 3600);
+            let now = Instant::now();
+            let mut c = app.cache.lock();
+            if c.len() >= eng.settings.cache_size && !c.contains_key(&key) {
+                evict(&mut c, eng.settings.cache_size);
+            }
+            let hits = c.get(&key).map_or(0, |e| e.hits);
+            c.insert(key, CacheEntry { data: resp.clone(), inserted: now, expires: now + Duration::from_secs(ttl as u64), hits, refreshing: false });
+        }
+    }
+    Ok((resp, up))
+}
+
+/// Retire la demande en cours même si la tâche qui la portait est abandonnée.
+struct Inflight<'a>(&'a App, &'a CacheKey);
+
+impl Drop for Inflight<'_> {
+    fn drop(&mut self) {
+        self.0.inflight.lock().remove(self.1);
+    }
+}
+
+async fn forward_cached(app: &Arc<App>, eng: &Arc<Engine>, q: &Query, req: &[u8]) -> Result<(Vec<u8>, String, bool), String> {
+    let key = (q.name.clone(), q.qtype, q.qclass);
+    let reply = |mut d: Vec<u8>, up: String, cached: bool| {
+        dnswire::set_id(&mut d, q.id);
+        Ok((d, up, cached))
+    };
+    if !eng.settings.cache_enabled || q.qtype == 255 {
+        let (d, up) = fetch(app, eng, &q.name, None, req).await?;
+        return reply(d, up, false);
+    }
+
+    let mut refresh = false;
+    let fresh = {
+        let mut c = app.cache.lock();
+        let now = Instant::now();
+        c.get_mut(&key).filter(|e| e.expires > now).map(|e| {
+            e.hits = e.hits.saturating_add(1);
+            // Un nom demandé souvent est redemandé avant d'expirer.
+            let life = e.expires - e.inserted;
+            if !e.refreshing && e.hits >= 3 && life >= Duration::from_secs(30) && e.expires - now < life / 10 {
+                e.refreshing = true;
+                refresh = true;
+            }
+            let mut d = e.data.clone();
+            dnswire::age_ttls(&mut d, e.inserted.elapsed().as_secs() as u32, 1);
+            d
+        })
+    };
+    if let Some(d) = fresh {
+        app.cache_hits.fetch_add(1, Ordering::Relaxed);
+        if refresh {
+            let (app, eng, key, req) = (app.clone(), eng.clone(), key.clone(), req.to_vec());
+            tokio::spawn(async move {
+                let name = key.0.clone();
+                if fetch(&app, &eng, &name, Some(key.clone()), &req).await.is_err() {
+                    if let Some(e) = app.cache.lock().get_mut(&key) {
+                        e.refreshing = false;
                     }
                 }
-            }
-            Ok((resp, name, false))
+            });
         }
-        Err(e) => Err(e.to_string()),
+        return reply(d, "cache".into(), true);
+    }
+    app.cache_misses.fetch_add(1, Ordering::Relaxed);
+
+    let waiting = {
+        let mut g = app.inflight.lock();
+        match g.get(&key) {
+            Some(tx) => Some(tx.subscribe()),
+            None => {
+                g.insert(key.clone(), tokio::sync::broadcast::channel(1).0);
+                None
+            }
+        }
+    };
+    let result = match waiting {
+        Some(mut rx) => match rx.recv().await {
+            Ok(r) => r,
+            Err(_) => fetch(app, eng, &q.name, Some(key.clone()), req).await,
+        },
+        None => {
+            let _guard = Inflight(app, &key);
+            let r = fetch(app, eng, &q.name, Some(key.clone()), req).await;
+            if let Some(tx) = app.inflight.lock().remove(&key) {
+                let _ = tx.send(r.clone());
+            }
+            r
+        }
+    };
+    match result {
+        Ok((d, up)) => reply(d, up, false),
+        Err(e) => {
+            // Mieux vaut une réponse un peu ancienne qu'une panne.
+            let stale = app.cache.lock().get(&key).filter(|c| c.expires + STALE > Instant::now()).map(|c| c.data.clone());
+            match stale {
+                Some(mut d) => {
+                    dnswire::age_ttls(&mut d, u32::MAX, 30);
+                    reply(d, "cache (périmé)".into(), true)
+                }
+                None => Err(e),
+            }
+        }
     }
 }
 
@@ -324,4 +412,22 @@ pub async fn handle(app: &Arc<App>, req: &[u8], client: IpAddr) -> Option<Vec<u8
         });
     }
     Some(o.resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn un_cache_plein_perd_les_reponses_qui_expirent_le_plus_tot() {
+        let now = Instant::now();
+        let mut c = HashMap::new();
+        for i in 0..100u64 {
+            let expires = now + Duration::from_secs(60 + i);
+            c.insert((format!("n{i}"), 1, 1), CacheEntry { data: Vec::new(), inserted: now, expires, hits: 0, refreshing: false });
+        }
+        evict(&mut c, 100);
+        assert_eq!(c.len(), 90);
+        assert!(!c.contains_key(&("n0".to_string(), 1, 1)) && c.contains_key(&("n99".to_string(), 1, 1)));
+    }
 }

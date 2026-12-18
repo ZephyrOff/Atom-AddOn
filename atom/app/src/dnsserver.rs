@@ -7,6 +7,10 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
+/// Connexions TCP simultanées, et délai maximal pour chaque lecture ou écriture.
+const TCP_MAX: usize = 256;
+const TCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
     let addr = app.cfg.dns_listen.clone();
     let udp = UdpSocket::bind(&addr)
@@ -19,26 +23,30 @@ pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
 
     let a2 = app.clone();
     tokio::spawn(async move {
+        let slots = Arc::new(tokio::sync::Semaphore::new(TCP_MAX));
         loop {
             match tcp.accept().await {
                 Ok((mut s, peer)) => {
+                    // Au-delà de la limite, la connexion est fermée tout de suite.
+                    let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
                     let app = a2.clone();
                     tokio::spawn(async move {
+                        let _slot = slot;
                         loop {
                             let mut lb = [0u8; 2];
-                            let r = tokio::time::timeout(std::time::Duration::from_secs(10), s.read_exact(&mut lb)).await;
+                            let r = tokio::time::timeout(TCP_TIMEOUT, s.read_exact(&mut lb)).await;
                             if !matches!(r, Ok(Ok(_))) {
                                 break;
                             }
                             let len = u16::from_be_bytes(lb) as usize;
                             let mut buf = vec![0u8; len];
-                            if s.read_exact(&mut buf).await.is_err() {
+                            if !matches!(tokio::time::timeout(TCP_TIMEOUT, s.read_exact(&mut buf)).await, Ok(Ok(_))) {
                                 break;
                             }
                             let Some(resp) = resolver::handle(&app, &buf, peer.ip()).await else { break };
                             let mut o = (resp.len() as u16).to_be_bytes().to_vec();
                             o.extend_from_slice(&resp);
-                            if s.write_all(&o).await.is_err() {
+                            if !matches!(tokio::time::timeout(TCP_TIMEOUT, s.write_all(&o)).await, Ok(Ok(()))) {
                                 break;
                             }
                         }

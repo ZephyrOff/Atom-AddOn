@@ -150,11 +150,31 @@ pages.certs = async function (token) {
       <div><span class="muted">Valide jusqu'au</span> ${new Date(c.not_after).toLocaleDateString('fr-FR')}</div>
       <div><span class="muted">Empreinte SHA-256</span> <span class="mono" style="word-break:break-all">${esc(c.fingerprint.match(/.{2}/g).join(':'))}</span></div>${extra}</div>`;
   };
-  main.innerHTML = `<div class="head"><div><h1>Certificats</h1><p>HTTPS pour l'interface web, et chiffrement des échanges entre les nœuds.</p></div></div><div id="cbody"></div>`;
+  main.innerHTML = `<div class="head"><div><h1>Certificats</h1><p>HTTPS pour l'interface web, et chiffrement des échanges entre les nœuds.</p></div></div><div id="cbody"></div>
+    <div class="card" id="cabox" style="margin-top:14px" hidden><h2>Sauvegarde de l'autorité du cluster</h2>
+      <p class="muted" style="margin-bottom:10px">L'autorité n'existe que sur le nœud qui l'a créée et ne figure pas dans la sauvegarde de configuration. Exporte-la, chiffrée par une phrase secrète, pour pouvoir la redonner à un autre nœud.</p>
+      <div class="stack" style="max-width:460px"><label class="lbl">Phrase secrète (10 caractères minimum)<input class="f" id="capw" type="password" autocomplete="new-password"></label>
+        <div class="row"><button class="btn" id="caexp">Exporter</button><input type="file" id="cafile" accept=".json,application/json" aria-label="Sauvegarde d'autorité à restaurer"><button class="btn" id="caimp">Restaurer sur ce nœud</button></div></div></div>`;
+  $('#caexp').onclick = guard(async () => {
+    const bundle = await api('POST', 'tls/cluster/ca-export', { passphrase: $('#capw').value });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(bundle)], { type: 'application/json' }));
+    a.download = 'atom-autorite.json'; a.click(); URL.revokeObjectURL(a.href);
+    $('#capw').value = ''; toast('Autorité exportée');
+  });
+  $('#caimp').onclick = guard(async () => {
+    const f = $('#cafile').files[0];
+    if (!f) throw new Error('choisis d\'abord le fichier de sauvegarde');
+    let bundle;
+    try { bundle = JSON.parse(await readFileText(f)); } catch { throw new Error('ce fichier n\'est pas du JSON valide'); }
+    await api('POST', 'tls/cluster/ca-import', { passphrase: $('#capw').value, bundle });
+    $('#capw').value = ''; toast('Autorité restaurée sur ce nœud'); draw();
+  });
   async function draw() {
     const s = await get('tls/status');
     if (token !== routeToken) return;
     const st = s.settings, mode = st.cluster_mode;
+    $('#cabox').hidden = !(mode === 'ca' || mode === 'off');
     const modeName = { off: 'Désactivé', ca: 'Autorité du cluster', selfsigned: 'Certificats auto-signés', pki: 'PKI privée' }[mode];
     const ae = document.activeElement;
     if (ae && ae.closest && ae.closest('#cbody') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)) return;
@@ -178,7 +198,7 @@ pages.certs = async function (token) {
           <div class="row"><input type="file" id="ifc" multiple aria-label="Fichiers de certificat et de clé"><button class="btn pri" id="iok">Importer</button><button class="btn" id="icancel">Annuler</button></div></div></div>
 
       <div class="card"><h2>Chiffrement des échanges entre nœuds <span class="tag ${mode === 'off' ? 'warn' : 'ok'}">${modeName}</span></h2>
-        <p class="muted" style="margin-bottom:12px">Quand il est activé, les nœuds se parlent en HTTPS et chacun présente un certificat que les autres vérifient (mTLS). Les échanges en clair sont refusés. Un nœud retiré ne peut plus se connecter.</p>
+        <p class="muted" style="margin-bottom:12px">Quand il est activé, les nœuds se parlent en HTTPS et chacun présente un certificat que les autres vérifient (mTLS). Les échanges en clair sont refusés. Un nœud retiré (page Cluster) ne peut plus se synchroniser, car le code du cluster change.</p>
         ${mode === 'off' && st.previous_mode && s.node ? `<div class="card" style="border-color:var(--warn);margin-bottom:12px"><b>Le chiffrement était activé (${esc({ ca: 'autorité du cluster', selfsigned: 'auto-signés', pki: 'PKI privée' }[st.previous_mode] || st.previous_mode)}).</b> Les certificats sont conservés : tu peux le réactiver sans refaire l'appairage.<div class="row" style="margin-top:8px"><button class="btn pri" id="mresume">Réactiver le chiffrement</button></div></div>` : ''}
         <div class="grid" style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr))">
           <div class="card" ${mode === 'ca' ? 'style="border-color:var(--accent)"' : ''}><h2>Autorité du cluster</h2><p class="muted">Atom crée une autorité de certification. Ce nœud signe les certificats des autres au moment de l'appairage.</p><div class="row" style="margin-top:10px"><button class="btn ${mode === 'ca' ? '' : 'pri'}" id="mca" ${mode === 'ca' && s.ca_has_key ? 'disabled' : ''}>${mode === 'ca' ? 'Active' : 'Activer'}</button></div></div>

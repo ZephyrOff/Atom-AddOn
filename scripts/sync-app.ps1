@@ -1,9 +1,9 @@
 ﻿# Recopie les sources de l'application dans l'add-on (le contexte de build ne peut pas sortir de atom/).
-# Usage : scripts\sync-app.ps1 [-App chemin\vers\le\depot\app]   (par défaut : ..\app, à côté de ce dépôt)
+# Usage : scripts\sync-app.ps1 [-App chemin\vers\le\depot\app]   (par défaut : ..\Atom, à côté de ce dépôt)
 param([string]$App)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $App) { $App = Join-Path (Split-Path -Parent $root) "app" }
+if (-not $App) { $App = Join-Path (Split-Path -Parent $root) "Atom" }
 if (-not (Test-Path (Join-Path $App "Cargo.toml"))) { throw "Application introuvable : $App" }
 $dst = Join-Path $root "atom\app"
 if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }

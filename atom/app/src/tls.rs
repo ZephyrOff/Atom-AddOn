@@ -14,10 +14,12 @@ use rcgen::{
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::RootCertStore;
+use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -66,15 +68,7 @@ fn write_secret(path: &std::path::Path, data: &str) -> Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-        f.write_all(data.as_bytes())?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, data)?;
+    crate::fsutil::write(path, data.as_bytes())?;
     Ok(())
 }
 
@@ -289,8 +283,6 @@ pub fn explain(e: &rustls::Error) -> String {
 /// Vérifie qu'un certificat de nœud fourni par l'utilisateur sera accepté : émis par l'autorité donnée,
 /// utilisable comme serveur et comme client, valable pour ses propres noms.
 pub fn validate_pki(cert_pem: &str, ca_pem: &str, required_name: Option<&str>) -> Result<()> {
-    use rustls::client::danger::ServerCertVerifier;
-    use rustls::pki_types::{ServerName, UnixTime};
     let chain = certs_from_pem(cert_pem)?;
     let (end, inter) = chain.split_first().ok_or_else(|| anyhow!("certificat vide"))?;
     let mut roots = RootCertStore::empty();
@@ -397,9 +389,57 @@ pub fn build_sync_client(app: &App) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().use_preconfigured_tls(cfg).user_agent(format!("atom/{}", crate::state::VERSION)).build()?)
 }
 
-/// Client qui ne vérifie pas le serveur : réservé à l'appairage, où l'on contrôle l'empreinte à la main.
-pub fn pairing_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().danger_accept_invalid_certs(true).user_agent(format!("atom/{}", crate::state::VERSION)).build()?)
+/// N'accepte qu'un certificat signé par l'autorité dont le code d'appairage donne l'empreinte.
+/// Le nom n'est pas contrôlé : l'adresse saisie peut différer de celles inscrites dans le certificat.
+#[derive(Debug)]
+struct Pinned {
+    fingerprint: String,
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let ca = intermediates
+            .iter()
+            .find(|c| fingerprint_der(c).starts_with(&self.fingerprint))
+            .ok_or_else(|| rustls::Error::General("l'autre nœud ne présente pas l'autorité indiquée par le code (vérifie le code, et que ce nœud est à jour)".into()))?;
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.clone().into_owned())?;
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider()).build().map_err(|e| rustls::Error::General(e.to_string()))?;
+        match verifier.verify_server_cert(end_entity, &[], server_name, &[], now) {
+            Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. })) => Ok(ServerCertVerified::assertion()),
+            other => other,
+        }
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &provider().signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &provider().signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        provider().signature_verification_algorithms.supported_schemes()
+    }
+}
+
+pub fn pairing_client(fingerprint: &str) -> Result<reqwest::Client> {
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned { fingerprint: fingerprint.to_string() }))
+        .with_no_client_auth();
+    // Sans SNI, l'autre nœud présente son certificat de cluster et non celui de l'interface.
+    cfg.enable_sni = false;
+    Ok(reqwest::Client::builder().use_preconfigured_tls(cfg).user_agent(format!("atom/{}", crate::state::VERSION)).build()?)
 }
 
 /// Remet à jour le client utilisé pour la synchronisation selon le mode actuel.
@@ -458,7 +498,8 @@ pub fn build_server_config(app: &App) -> Result<Option<rustls::ServerConfig>> {
     };
     let node = match (st.cluster_mode.as_str(), read(app, "node.crt"), read(app, "node.key")) {
         ("off", _, _) => None,
-        (_, Some(c), Some(k)) => Some(Arc::new(certified_key(&c, &k)?)),
+        // L'autorité est jointe au certificat : un nœud qui s'appaire la vérifie par son empreinte.
+        (_, Some(c), Some(k)) => Some(Arc::new(certified_key(&format!("{}\n{}", c.trim_end(), read(app, "ca.crt").unwrap_or_default()), &k)?)),
         _ => None,
     };
     if web.is_none() && node.is_none() {
@@ -537,7 +578,9 @@ pub async fn run(app: Arc<App>, router: Router) {
                 }
                 current = None;
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+                // Même adresse que l'interface en HTTP : « 127.0.0.1 » vaut aussi pour le HTTPS.
+                let host = app.cfg.http_listen.rsplit_once(':').map_or("0.0.0.0", |(h, _)| h).trim_matches(['[', ']']).to_string();
+                match tokio::net::TcpListener::bind((host.as_str(), port)).await {
                     Ok(l) => {
                         tracing::info!("HTTPS à l'écoute sur le port {port}");
                         *app.tls_listening.lock() = Some(port);

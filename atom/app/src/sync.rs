@@ -6,7 +6,7 @@
 //! immédiatement. Une interrogation périodique rattrape tout retard.
 
 use crate::qlog::LogEntry;
-use crate::state::{App, Peer, PeerStatus};
+use crate::state::{App, Peer, PeerStatus, PendingRekey};
 use crate::store::{now_ms, Obj};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -155,30 +155,125 @@ pub fn answer_pull(app: &Arc<App>, req: PullReq) -> PullResp {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Rekey {
+    pub token: String,
+    #[serde(default)]
+    pub revoked: Vec<String>,
+}
+
+/// Retire des nœuds de la liste des pairs, sans que la découverte puisse les ramener.
+pub fn forget(app: &Arc<App>, ids: &[String]) {
+    {
+        let mut n = app.node.lock();
+        let me = n.node_id.clone();
+        for id in ids.iter().filter(|i| **i != me) {
+            n.peers.retain(|p| &p.id != id);
+            n.pending_rekey.retain(|p| &p.id != id);
+            if !n.forgotten.contains(id) {
+                n.forgotten.push(id.clone());
+            }
+            crate::tls::remove(app, &format!("peers/{id}.crt"));
+        }
+    }
+    for id in ids {
+        app.store.forget_peer(id);
+        app.peer_status.lock().remove(id);
+    }
+    app.save_node();
+    crate::tls::refresh_sync_client(app);
+    app.tls_reload.notify_one();
+}
+
+/// Change le code du cluster et le transmet aux nœuds restants. Les nœuds `revoked` ne le reçoivent pas.
+pub async fn rotate_token(app: &Arc<App>, revoked: Vec<String>) {
+    forget(app, &revoked);
+    {
+        let mut n = app.node.lock();
+        let old = n.set_token(crate::state::random_hex(16));
+        let peers = n.peers.clone();
+        for p in peers {
+            // Un nœud déjà en attente connaît encore un code plus ancien : on le garde.
+            if !n.pending_rekey.iter().any(|x| x.id == p.id) {
+                n.pending_rekey.push(PendingRekey { id: p.id, name: p.name, url: p.url, old_token: old.clone(), revoked: Vec::new() });
+            }
+        }
+        for x in n.pending_rekey.iter_mut() {
+            x.revoked.extend(revoked.iter().filter(|r| !x.revoked.contains(r)).cloned().collect::<Vec<_>>());
+        }
+    }
+    app.save_node();
+    deliver_rekeys(app).await;
+}
+
+async fn deliver_rekeys(app: &Arc<App>) {
+    let (pending, token) = {
+        let n = app.node.lock();
+        (n.pending_rekey.clone(), n.cluster_token.clone())
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for p in pending {
+        let client = app.sync_client.load_full();
+        let body = Rekey { token: token.clone(), revoked: p.revoked.clone() };
+        set.spawn(async move {
+            let sent = client
+                .post(format!("{}/api/sync/rekey", p.url.trim_end_matches('/')))
+                .bearer_auth(&p.old_token)
+                .timeout(Duration::from_secs(5))
+                .json(&body)
+                .send()
+                .await;
+            sent.is_ok_and(|r| r.status().is_success()).then_some(p.id)
+        });
+    }
+    let mut done = Vec::new();
+    while let Some(r) = set.join_next().await {
+        done.extend(r.ok().flatten());
+    }
+    // Le code a pu changer de nouveau pendant l'envoi : dans ce cas on renverra le plus récent.
+    let changed = {
+        let mut n = app.node.lock();
+        let before = n.pending_rekey.len();
+        if n.cluster_token == token {
+            n.pending_rekey.retain(|x| !done.contains(&x.id));
+        }
+        before != n.pending_rekey.len()
+    };
+    if changed {
+        app.save_node();
+    }
+}
+
 pub async fn sync_once(app: &Arc<App>) {
+    deliver_rekeys(app).await;
     let (peers, token) = {
         let n = app.node.lock();
         (n.peers.clone(), n.cluster_token.clone())
     };
+    // En parallèle : un nœud éteint ne retarde pas les autres.
+    let mut set = tokio::task::JoinSet::new();
     for p in peers {
-        match pull_from(app, &p.id, &p.url, &token).await {
-            Ok((nc, nl)) => {
-                if nc > 0 {
-                    tracing::info!("synchro depuis {} : {nc} objet(s) de configuration", p.name);
+        let (app, token) = (app.clone(), token.clone());
+        set.spawn(async move {
+            match pull_from(&app, &p.id, &p.url, &token).await {
+                Ok((nc, _)) => {
+                    if nc > 0 {
+                        tracing::info!("synchro depuis {} : {nc} objet(s) de configuration", p.name);
+                    }
                 }
-                let _ = nl;
-            }
-            Err(e) => {
-                let mut ps = app.peer_status.lock();
-                let s = ps.entry(p.id.clone()).or_default();
-                s.ok = false;
-                s.last_error = Some(format!("{e:#}"));
-                if s.name.is_empty() {
-                    s.name = p.name.clone();
+                Err(e) => {
+                    let mut ps = app.peer_status.lock();
+                    let s = ps.entry(p.id.clone()).or_default();
+                    s.ok = false;
+                    s.last_error = Some(format!("{e:#}"));
+                    if s.name.is_empty() {
+                        s.name = p.name.clone();
+                    }
                 }
             }
-        }
+        });
     }
+    while set.join_next().await.is_some() {}
 }
 
 async fn notify_peers(app: &Arc<App>) {
@@ -186,16 +281,14 @@ async fn notify_peers(app: &Arc<App>) {
         let n = app.node.lock();
         (n.peers.clone(), n.cluster_token.clone())
     };
+    let mut set = tokio::task::JoinSet::new();
     for p in peers {
-        let _ = app
-            .sync_client
-            .load_full()
-            .post(format!("{}/api/sync/notify", p.url.trim_end_matches('/')))
-            .bearer_auth(&token)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await;
+        let request = app.sync_client.load_full().post(format!("{}/api/sync/notify", p.url.trim_end_matches('/'))).bearer_auth(&token).timeout(Duration::from_secs(3));
+        set.spawn(async move {
+            let _ = request.send().await;
+        });
     }
+    while set.join_next().await.is_some() {}
 }
 
 pub async fn run(app: Arc<App>) {

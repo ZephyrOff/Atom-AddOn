@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 #[derive(Clone, Debug)]
@@ -28,7 +28,17 @@ pub struct Upstream {
     pub backup: bool,
     pub proto: Proto,
     https: Option<reqwest::Client>,
+    /// Connexions TCP ou TLS ouvertes, réutilisées pour les requêtes suivantes.
+    pool: Mutex<Vec<(Conn, Instant)>>,
 }
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+type Conn = Box<dyn Stream>;
+
+const POOL_MAX: usize = 8;
+/// Au-delà, le serveur a probablement fermé la connexion de son côté.
+const POOL_IDLE: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Serialize, Default, Debug)]
 pub struct Health {
@@ -126,7 +136,7 @@ impl Upstream {
         } else {
             None
         };
-        Ok(Self { id: id.into(), name: name.into(), domains, backup, proto, https })
+        Ok(Self { id: id.into(), name: name.into(), domains, backup, proto, https, pool: Mutex::new(Vec::new()) })
     }
 
     /// Envoie la requête et retourne la réponse brute (l'ID de la réponse est celui de `req`).
@@ -137,6 +147,9 @@ impl Upstream {
         dnswire::set_id(&mut q, wire_id);
         let fut = self.exchange_inner(&q, wire_id);
         let mut resp = tokio::time::timeout(tmo, fut).await.map_err(|_| anyhow!("délai dépassé"))??;
+        if !dnswire::question_matches(&q, &resp) {
+            bail!("la réponse ne correspond pas à la question posée");
+        }
         dnswire::set_id(&mut resp, orig);
         Ok(resp)
     }
@@ -154,28 +167,14 @@ impl Upstream {
                     if n >= 12 && u16::from_be_bytes([buf[0], buf[1]]) == id {
                         buf.truncate(n);
                         if dnswire::response_info(&buf).map_or(false, |i| i.truncated) {
-                            return tcp_exchange(*sa, q, id).await;
+                            let mut s = connect_tcp(*sa).await?;
+                            return framed(&mut s, q, id).await;
                         }
                         return Ok(buf);
                     }
                 }
             }
-            Proto::Tcp(sa) => tcp_exchange(*sa, q, id).await,
-            Proto::Tls { host, port, bootstrap } => {
-                let sa = match bootstrap {
-                    Some(ip) => SocketAddr::new(*ip, *port),
-                    None => tokio::net::lookup_host((host.as_str(), *port))
-                        .await?
-                        .next()
-                        .ok_or_else(|| anyhow!("résolution de {host} impossible"))?,
-                };
-                let tcp = TcpStream::connect(sa).await?;
-                tcp.set_nodelay(true).ok();
-                let name = rustls::pki_types::ServerName::try_from(host.clone())?;
-                let conn = tokio_rustls::TlsConnector::from(tls_config());
-                let mut tls = conn.connect(name, tcp).await?;
-                framed(&mut tls, q, id).await
-            }
+            Proto::Tcp(_) | Proto::Tls { .. } => self.pooled(q, id).await,
             Proto::Https { url, .. } => {
                 let c = self.https.as_ref().ok_or_else(|| anyhow!("client HTTPS absent"))?;
                 let r = c
@@ -196,15 +195,62 @@ impl Upstream {
             }
         }
     }
+
+    /// Envoie la requête sur une connexion déjà ouverte si possible, sinon en ouvre une.
+    async fn pooled(&self, q: &[u8], id: u16) -> Result<Vec<u8>> {
+        loop {
+            let idle = {
+                let mut pool = self.pool.lock();
+                pool.retain(|(_, t)| t.elapsed() < POOL_IDLE);
+                pool.pop()
+            };
+            let reused = idle.is_some();
+            let mut conn = match idle {
+                Some((c, _)) => c,
+                None => self.connect().await?,
+            };
+            match framed(&mut conn, q, id).await {
+                Ok(resp) => {
+                    let mut pool = self.pool.lock();
+                    if pool.len() < POOL_MAX {
+                        pool.push((conn, Instant::now()));
+                    }
+                    return Ok(resp);
+                }
+                // Une connexion réutilisée a pu être fermée par le serveur : on recommence avec une neuve.
+                Err(_) if reused => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn connect(&self) -> Result<Conn> {
+        match &self.proto {
+            Proto::Tcp(sa) => Ok(Box::new(connect_tcp(*sa).await?)),
+            Proto::Tls { host, port, bootstrap } => {
+                let sa = match bootstrap {
+                    Some(ip) => SocketAddr::new(*ip, *port),
+                    None => tokio::net::lookup_host((host.as_str(), *port))
+                        .await?
+                        .next()
+                        .ok_or_else(|| anyhow!("résolution de {host} impossible"))?,
+                };
+                let tcp = connect_tcp(sa).await?;
+                let name = rustls::pki_types::ServerName::try_from(host.clone())?;
+                Ok(Box::new(tokio_rustls::TlsConnector::from(tls_config()).connect(name, tcp).await?))
+            }
+            _ => bail!("protocole sans connexion"),
+        }
+    }
 }
 
-async fn tcp_exchange(sa: SocketAddr, q: &[u8], id: u16) -> Result<Vec<u8>> {
-    let mut s = TcpStream::connect(sa).await?;
+async fn connect_tcp(sa: SocketAddr) -> Result<TcpStream> {
+    let s = TcpStream::connect(sa).await?;
     s.set_nodelay(true).ok();
-    framed(&mut s, q, id).await
+    Ok(s)
 }
 
-async fn framed<S: AsyncReadExt + AsyncWriteExt + Unpin>(s: &mut S, q: &[u8], id: u16) -> Result<Vec<u8>> {
+async fn framed<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, q: &[u8], id: u16) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(q.len() + 2);
     out.extend_from_slice(&(q.len() as u16).to_be_bytes());
     out.extend_from_slice(q);
@@ -329,13 +375,14 @@ async fn forward_set(cands: Vec<Arc<Upstream>>, health: &HealthMap, parallel: bo
             set.spawn(async move {
                 let t = Instant::now();
                 let r = u.exchange(&req, tmo).await;
-                let rec = match &r {
-                    Ok(b) if dnswire::response_info(b).map_or(false, |i| i.rcode != dnswire::RC_SERVFAIL) => Ok(t.elapsed().as_millis() as u64),
-                    Ok(_) => Err("SERVFAIL".to_string()),
-                    Err(e) => Err(e.to_string()),
-                };
-                record(&health, &u.id, &rec);
-                (r, u.name.clone(), rec.is_ok())
+                // Un SERVFAIL concerne le domaine demandé, pas l'état de l'upstream : seule la sonde en juge.
+                let good = r.as_ref().is_ok_and(|b| dnswire::response_info(b).is_some_and(|i| i.rcode != dnswire::RC_SERVFAIL));
+                if good {
+                    record(&health, &u.id, &Ok(t.elapsed().as_millis() as u64));
+                } else if let Err(e) = &r {
+                    record(&health, &u.id, &Err(e.to_string()));
+                }
+                (r, u.name.clone(), good)
             });
         }
         while let Some(j) = set.join_next().await {
@@ -359,10 +406,7 @@ async fn forward_set(cands: Vec<Arc<Upstream>>, health: &HealthMap, parallel: bo
                 record(health, &u.id, &Ok(t.elapsed().as_millis() as u64));
                 return Ok((b, u.name.clone()));
             }
-            Ok(_) => {
-                record(health, &u.id, &Err("SERVFAIL".into()));
-                last_err = anyhow!("SERVFAIL de {}", u.name);
-            }
+            Ok(_) => last_err = anyhow!("SERVFAIL de {}", u.name),
             Err(e) => {
                 record(health, &u.id, &Err(e.to_string()));
                 last_err = e;
@@ -370,4 +414,77 @@ async fn forward_set(cands: Vec<Arc<Upstream>>, health: &HealthMap, parallel: bo
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// Faux serveur DNS en TCP : répond à chaque question avec le code `rcode` et compte les connexions.
+    async fn server(rcode: u8, per_conn: usize) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    for _ in 0..per_conn {
+                        let mut lb = [0u8; 2];
+                        if s.read_exact(&mut lb).await.is_err() {
+                            return;
+                        }
+                        let mut q = vec![0u8; u16::from_be_bytes(lb) as usize];
+                        s.read_exact(&mut q).await.unwrap();
+                        q[2] |= 0x80;
+                        q[3] = (q[3] & 0xF0) | rcode;
+                        let mut out = (q.len() as u16).to_be_bytes().to_vec();
+                        out.extend_from_slice(&q);
+                        s.write_all(&out).await.unwrap();
+                    }
+                });
+            }
+        });
+        (addr, count)
+    }
+
+    fn upstream(addr: SocketAddr) -> Arc<Upstream> {
+        Arc::new(Upstream::new("t", "test", &format!("tcp://{addr}"), "", Vec::new(), false).unwrap())
+    }
+
+    #[tokio::test]
+    async fn la_connexion_est_reutilisee_puis_rouverte_si_le_serveur_la_ferme() {
+        let (addr, count) = server(0, 2).await;
+        let u = upstream(addr);
+        let q = dnswire::build_query(7, "exemple.lan", dnswire::T_A);
+        for _ in 0..5 {
+            u.exchange(&q, Duration::from_secs(2)).await.unwrap();
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn un_servfail_ne_met_pas_l_upstream_hors_service() {
+        let (addr, _) = server(dnswire::RC_SERVFAIL, 10).await;
+        let health: HealthMap = Default::default();
+        let q = dnswire::build_query(7, "casse.lan", dnswire::T_A);
+        for parallel in [false, true] {
+            assert!(forward(&[upstream(addr)], &health, parallel, "casse.lan", &q, Duration::from_secs(2)).await.is_err());
+        }
+        assert!(health.lock().get("t").is_none_or(|h| h.up != Some(false)));
+    }
+
+    #[test]
+    fn une_reponse_a_une_autre_question_est_refusee() {
+        let q = dnswire::build_query(7, "exemple.lan", dnswire::T_A);
+        let mut r = dnswire::build_query(7, "autre.lan", dnswire::T_A);
+        r[2] |= 0x80;
+        assert!(!dnswire::question_matches(&q, &r));
+        let mut r = q.clone();
+        r[2] |= 0x80;
+        assert!(dnswire::question_matches(&q, &r));
+    }
 }

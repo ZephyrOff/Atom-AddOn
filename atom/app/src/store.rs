@@ -139,6 +139,7 @@ pub fn summarize(col: &str, v: &Value) -> String {
         "rules" => "règles personnalisées".into(),
         "tempallow" => format!("{} (autorisation temporaire)", s("domain")),
         "settings" => "réglages DNS".into(),
+        "logctl" => "journal des requêtes vidé".into(),
         _ => String::new(),
     }
 }
@@ -173,8 +174,7 @@ impl Store {
             objs: HashMap::new(),
             vv: HashMap::new(),
         };
-        if let Ok(data) = std::fs::read(&path) {
-            let snap: Snapshot = serde_json::from_slice(&data)?;
+        if let Some(snap) = crate::fsutil::read_json::<Snapshot>(&path)? {
             inner.seq = snap.seq;
             inner.last_wall = snap.last_wall;
             inner.last_ctr = snap.last_ctr;
@@ -294,6 +294,16 @@ impl Store {
 
     pub fn get(&self, col: &str, id: &str) -> Option<Value> {
         self.inner.lock().objs.get(&key(col, id)).and_then(|o| o.val.clone())
+    }
+
+    /// Premier objet d'une collection qui vérifie `pred`, sans copier les autres.
+    pub fn find(&self, col: &str, pred: impl Fn(&Value) -> bool) -> Option<(String, Value)> {
+        let g = self.inner.lock();
+        g.objs.values().filter(|o| o.col == col).find_map(|o| o.val.as_ref().filter(|v| pred(v)).map(|v| (o.id.clone(), v.clone())))
+    }
+
+    pub fn count(&self, col: &str) -> usize {
+        self.inner.lock().objs.values().filter(|o| o.col == col && o.val.is_some()).count()
     }
 
     /// Objets vivants d'une collection : (id, valeur, HLC).
@@ -534,11 +544,8 @@ impl Store {
                 vv: g.vv.clone(),
             }
         };
-        let tmp = self.path.with_extension("tmp");
         if let Ok(data) = serde_json::to_vec(&snap) {
-            if std::fs::write(&tmp, data).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
-            }
+            let _ = crate::fsutil::write_keep(&self.path, &data);
         }
         self.save_side_files();
     }
@@ -549,11 +556,7 @@ impl Store {
             return;
         }
         let write = |name: &str, data: Vec<u8>| {
-            let p = self.path.with_file_name(name);
-            let tmp = p.with_extension("tmp");
-            if std::fs::write(&tmp, data).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
-            }
+            let _ = crate::fsutil::write(&self.path.with_file_name(name), &data);
         };
         if let Ok(d) = serde_json::to_vec(&*self.history.lock()) {
             write("history.json", d);

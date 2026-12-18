@@ -37,7 +37,7 @@ fn read_index(app: &App) -> Vec<SnapshotMeta> {
 fn write_index(app: &App, idx: &[SnapshotMeta]) {
     let _ = std::fs::create_dir_all(dir(app));
     if let Ok(d) = serde_json::to_vec(idx) {
-        let _ = std::fs::write(dir(app).join("index.json"), d);
+        let _ = crate::fsutil::write(&dir(app).join("index.json"), &d);
     }
 }
 
@@ -68,7 +68,7 @@ pub fn take(app: &App, label: &str, auto: bool) -> Option<SnapshotMeta> {
     }
     let id = random_hex(6);
     let _ = std::fs::create_dir_all(dir(app));
-    std::fs::write(dir(app).join(format!("{id}.json")), &data).ok()?;
+    crate::fsutil::write(&dir(app).join(format!("{id}.json")), data.as_ref()).ok()?;
     let meta = SnapshotMeta { id, ts: now_ms(), label: label.to_string(), auto, objects: objs.len(), hash };
     idx.push(meta.clone());
     // Rotation : on garde les derniers instantanés de chaque sorte.

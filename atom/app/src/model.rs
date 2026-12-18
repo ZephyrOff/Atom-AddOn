@@ -18,6 +18,8 @@ pub struct Settings {
     pub timeout_ms: u64,
     pub pause_until: Option<u64>,
     pub log_enabled: bool,
+    /// Durée de conservation du journal des requêtes, en jours.
+    pub log_retention_days: u32,
     /// Demande aux upstreams de valider DNSSEC (bit AD/DO) et signale le résultat dans le journal.
     pub dnssec: bool,
 }
@@ -34,6 +36,7 @@ impl Default for Settings {
             timeout_ms: 3000,
             pause_until: None,
             log_enabled: true,
+            log_retention_days: 7,
             dnssec: false,
         }
     }
@@ -189,6 +192,7 @@ pub fn validate(col: &str, v: Value) -> Result<Value, String> {
             }
             s.timeout_ms = s.timeout_ms.clamp(200, 20000);
             s.cache_size = s.cache_size.clamp(100, 1_000_000);
+            s.log_retention_days = s.log_retention_days.clamp(1, 365);
             Ok(ser(&s))
         }
         "upstreams" => {

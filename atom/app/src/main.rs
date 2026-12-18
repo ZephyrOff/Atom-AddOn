@@ -8,6 +8,7 @@ mod dnsserver;
 mod dnswire;
 mod engine;
 mod filter;
+mod fsutil;
 mod lists;
 mod model;
 mod qlog;
@@ -40,7 +41,7 @@ fn parse_args() -> RunCfg {
         password: env("ATOM_PASSWORD"),
         trusted_ip: env("ATOM_TRUSTED_IP"),
         advertise_url: env("ATOM_ADVERTISE_URL"),
-        log_retention: env("ATOM_LOG_RETENTION").and_then(|v| v.parse().ok()).unwrap_or(100_000),
+        log_retention: env("ATOM_LOG_RETENTION").and_then(|v| v.parse().ok()).unwrap_or(1_000_000),
         allowed_origins: env("ATOM_ALLOWED_ORIGINS").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
         trusted_proxies: env("ATOM_TRUSTED_PROXIES").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
     };
@@ -92,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
 
     let store = Arc::new(Store::open(cfg.data_dir.join("config.json"), &node.node_id)?);
     model::seed_defaults(&store);
-    let qlog = Arc::new(qlog::QLog::open(cfg.data_dir.join("querylog.json"), &node.node_id, cfg.log_retention));
+    let qlog = Arc::new(qlog::QLog::open(&cfg.data_dir, &node.node_id, cfg.log_retention)?);
     let lists_meta: HashMap<String, ListMeta> = std::fs::read(cfg.data_dir.join("lists").join("meta.json"))
         .ok()
         .and_then(|d| serde_json::from_slice(&d).ok())
@@ -106,6 +107,7 @@ async fn main() -> anyhow::Result<()> {
         qlog,
         engine: ArcSwap::from_pointee(Engine::empty()),
         cache: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
         health: Default::default(),
         lists_meta: Mutex::new(lists_meta),
         parse_cache: Mutex::new(HashMap::new()),
@@ -162,25 +164,33 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Sauvegardes périodiques.
+    // Sauvegarde de la configuration à chaque changement.
     {
         let app = app.clone();
         tokio::spawn(async move {
             let mut rx = app.store.version.subscribe();
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            while rx.changed().await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                rx.borrow_and_update();
+                app.store.save();
+            }
+        });
+    }
+    // Journal : écriture par lots chaque seconde, purge chaque minute ou dès qu'un réglage change.
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut rx = app.store.version.subscribe();
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut seconds = 0u64;
             loop {
-                tokio::select! {
-                    r = rx.changed() => {
-                        if r.is_err() { break; }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        rx.borrow_and_update();
-                        app.store.save();
-                    }
-                    _ = tick.tick() => {
-                        let a = app.clone();
-                        let _ = tokio::task::spawn_blocking(move || a.qlog.save_if_dirty()).await;
-                    }
-                }
+                tick.tick().await;
+                let changed = rx.has_changed().unwrap_or(false);
+                rx.borrow_and_update();
+                let purge = changed || seconds % 60 == 0;
+                seconds += 1;
+                let a = app.clone();
+                let _ = tokio::task::spawn_blocking(move || if purge { maintain_log(&a) } else { a.qlog.flush() }).await;
             }
         });
     }
@@ -249,10 +259,16 @@ async fn main() -> anyhow::Result<()> {
             shutdown_signal().await;
             tracing::info!("arrêt en cours, sauvegarde...");
             a.store.save();
-            a.qlog.save_if_dirty();
+            a.qlog.flush();
         })
         .await?;
     Ok(())
+}
+
+pub fn maintain_log(app: &App) {
+    let days = app.store.get("settings", "main").and_then(|v| serde_json::from_value::<model::Settings>(v).ok()).unwrap_or_default().log_retention_days;
+    let cleared = app.store.get("logctl", "main").and_then(|v| v["cleared_before"].as_u64()).unwrap_or(0);
+    app.qlog.maintain(days, cleared);
 }
 
 async fn shutdown_signal() {

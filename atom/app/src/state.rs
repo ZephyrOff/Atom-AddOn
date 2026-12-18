@@ -43,6 +43,17 @@ pub struct Peer {
     pub ca_pem: String,
 }
 
+/// Nœud à prévenir d'un changement de code : on s'adresse à lui avec celui qu'il connaît encore.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PendingRekey {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub old_token: String,
+    /// Nœuds retirés qu'il doit oublier aussi.
+    pub revoked: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct NodeFile {
@@ -60,6 +71,10 @@ pub struct NodeFile {
     pub peers: Vec<Peer>,
     /// Nœuds retirés à la main : la propagation automatique ne les rajoute pas.
     pub forgotten: Vec<String>,
+    /// Anciens codes du cluster : refusés, mais sans compter comme des tentatives d'intrusion.
+    pub retired_tokens: Vec<String>,
+    /// Nœuds qui n'ont pas encore reçu le nouveau code du cluster.
+    pub pending_rekey: Vec<PendingRekey>,
     /// Réglages HTTPS et chiffrement du cluster (propres à ce nœud).
     pub tls: crate::tls::TlsSettings,
     /// Adresse du nœud qui détient l'autorité du cluster (pour renouveler le certificat).
@@ -67,6 +82,18 @@ pub struct NodeFile {
     /// Adresse d'écoute choisie depuis l'interface (« 0.0.0.0 » ou « 127.0.0.1 »), vide = valeur de la configuration.
     pub bind_dns: String,
     pub bind_http: String,
+}
+
+impl NodeFile {
+    /// Adopte un nouveau code du cluster et retourne l'ancien.
+    pub fn set_token(&mut self, token: String) -> String {
+        let old = std::mem::replace(&mut self.cluster_token, token);
+        self.retired_tokens.retain(|t| *t != old && *t != self.cluster_token);
+        self.retired_tokens.push(old.clone());
+        let extra = self.retired_tokens.len().saturating_sub(10);
+        self.retired_tokens.drain(..extra);
+        old
+    }
 }
 
 /// Remplace l'adresse (pas le port) d'une écoute `hôte:port`.
@@ -117,8 +144,16 @@ pub struct ListMeta {
 
 pub struct CacheEntry {
     pub data: Vec<u8>,
+    pub inserted: Instant,
     pub expires: Instant,
+    pub hits: u32,
+    /// Un rafraîchissement anticipé est en cours.
+    pub refreshing: bool,
 }
+
+pub type CacheKey = (String, u16, u16);
+/// Réponse d'un upstream partagée entre les demandes identiques en attente : (réponse, upstream) ou erreur.
+pub type Fetched = Result<(Vec<u8>, String), String>;
 
 pub struct App {
     pub cfg: RunCfg,
@@ -126,7 +161,9 @@ pub struct App {
     pub store: Arc<Store>,
     pub qlog: Arc<QLog>,
     pub engine: ArcSwap<Engine>,
-    pub cache: Mutex<HashMap<(String, u16, u16), CacheEntry>>,
+    pub cache: Mutex<HashMap<CacheKey, CacheEntry>>,
+    /// Demandes en cours vers les upstreams, pour ne pas envoyer deux fois la même question.
+    pub inflight: Mutex<HashMap<CacheKey, tokio::sync::broadcast::Sender<Fetched>>>,
     pub health: HealthMap,
     pub lists_meta: Mutex<HashMap<String, ListMeta>>,
     pub parse_cache: Mutex<HashMap<String, (String, Arc<ParsedList>)>>,
@@ -182,7 +219,7 @@ impl App {
         let n = self.node.lock().clone();
         let path = self.cfg.data_dir.join("node.json");
         if let Ok(data) = serde_json::to_vec_pretty(&n) {
-            let _ = std::fs::write(path, data);
+            let _ = crate::fsutil::write_keep(&path, &data);
         }
     }
 
@@ -191,7 +228,7 @@ impl App {
         let dir = self.cfg.data_dir.join("lists");
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(data) = serde_json::to_vec(&m) {
-            let _ = std::fs::write(dir.join("meta.json"), data);
+            let _ = crate::fsutil::write(&dir.join("meta.json"), &data);
         }
     }
 }
@@ -199,10 +236,7 @@ impl App {
 /// Charge ou crée le fichier du nœud. Retourne aussi le mot de passe généré, le cas échéant.
 pub fn load_node(cfg: &RunCfg) -> anyhow::Result<(NodeFile, Option<String>)> {
     let path = cfg.data_dir.join("node.json");
-    let mut n: NodeFile = match std::fs::read(&path) {
-        Ok(d) => serde_json::from_slice(&d)?,
-        Err(_) => NodeFile::default(),
-    };
+    let mut n: NodeFile = crate::fsutil::read_json(&path)?.unwrap_or_default();
     let mut generated = None;
     if n.node_id.is_empty() {
         n.node_id = random_hex(6);
@@ -230,6 +264,6 @@ pub fn load_node(cfg: &RunCfg) -> anyhow::Result<(NodeFile, Option<String>)> {
         n.pw = Some(crate::auth::hash_pw(&pw));
         generated = Some(pw);
     }
-    std::fs::write(&path, serde_json::to_vec_pretty(&n)?)?;
+    crate::fsutil::write_keep(&path, &serde_json::to_vec_pretty(&n)?)?;
     Ok((n, generated))
 }

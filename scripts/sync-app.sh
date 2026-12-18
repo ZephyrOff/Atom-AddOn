@@ -1,9 +1,9 @@
 #!/bin/sh
 # Recopie les sources de l'application dans l'add-on (le contexte de build ne peut pas sortir de atom/).
-# Usage : scripts/sync-app.sh [chemin/vers/le/depot/app]   (par défaut : ../app, à côté de ce dépôt)
+# Usage : scripts/sync-app.sh [chemin/vers/le/depot/app]   (par défaut : ../Atom, à côté de ce dépôt)
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-app=${1:-"$root/../app"}
+app=${1:-"$root/../Atom"}
 [ -f "$app/Cargo.toml" ] || { echo "Application introuvable : $app" >&2; exit 1; }
 rm -rf "$root/atom/app"
 mkdir -p "$root/atom/app"

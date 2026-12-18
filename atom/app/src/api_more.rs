@@ -202,6 +202,13 @@ async fn health(State(app): State<Arc<App>>) -> Res {
             problems.push(json!({"level": "warn", "scope": me_name, "text": format!("upstream injoignable : {}", down.join(", "))}));
         }
     }
+    for (file, e) in crate::fsutil::errors() {
+        problems.push(json!({"level": "bad", "scope": me_name, "text": format!("écriture impossible ({file}) : {e}")}));
+    }
+    let pending: Vec<String> = app.node.lock().pending_rekey.iter().map(|p| p.name.clone()).collect();
+    if !pending.is_empty() {
+        problems.push(json!({"level": "warn", "scope": me_name, "text": format!("nouveau code du cluster pas encore transmis à : {}", pending.join(", "))}));
+    }
     for (id, m) in app.lists_meta.lock().iter() {
         if let (Some(e), Some(l)) = (&m.error, app.store.get("lists", id)) {
             problems.push(json!({"level": "warn", "scope": me_name, "text": format!("liste « {} » : {e}", l["name"].as_str().unwrap_or(id))}));
@@ -275,7 +282,7 @@ fn self_detail(app: &Arc<App>, me_id: &str) -> (Value, Value, Value) {
         let n = app.node.lock();
         (n.tls.web_enabled, n.tls.web_port, n.tls.redirect_http, n.tls.cluster_mode.clone())
     };
-    let objects: serde_json::Map<String, Value> = model::COLLECTIONS.iter().map(|c| (c.to_string(), json!(app.store.list(c).len()))).collect();
+    let objects: serde_json::Map<String, Value> = model::COLLECTIONS.iter().map(|c| (c.to_string(), json!(app.store.count(c)))).collect();
     let custom_rules = app.store.get("rules", "main").and_then(|v| v["text"].as_str().map(|t| t.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with(['!', '#'])).count())).unwrap_or(0);
     let health = app.health.lock().clone();
     let mut ups: Vec<Value> = app

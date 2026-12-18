@@ -1,5 +1,5 @@
 name: Atom
-version: "0.4.0"
+version: "0.5.0"
 slug: atom
 description: Résolveur DNS filtrant compatible AdGuard, avec cluster multi-nœuds
 url: https://github.com/zephyroff/atom-ha
@@ -28,7 +28,7 @@ options:
   node_name: ""
   advertise_url: ""
   allowed_origins: ""
-  log_retention: 100000
+  log_retention: 1000000
 schema:
   password: password?
   node_name: str?
